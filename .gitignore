@@ -1,0 +1,31 @@
+# Environment
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Node
+node_modules/
+
+# Build
+dist/
+build/
+
+# Firebase cache
+.firebase/
+
+# IDE
+.vscode/
+.idea/
+
+# Logs and cache
+*.log
+.cache/
+
+# Model weights (nếu lưu trữ bên ngoài)
+*.safetensors

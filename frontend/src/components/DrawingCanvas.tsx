@@ -11,6 +11,7 @@ const CANVAS_HEIGHT = 260;
 export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ onImageReady }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [isDrawing, setIsDrawing] = useState(false);
+  const [isEraser, setIsEraser] = useState(false);
   const [lineWidth, setLineWidth] = useState(5);
   const [history, setHistory] = useState<ImageData[]>([]);
 
@@ -75,6 +76,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ onImageReady }) =>
     setHistory((prev) => [...prev.slice(-19), snapshot]);
 
     const { x, y } = getCoords(e);
+    ctx.globalCompositeOperation = isEraser ? "destination-out" : "source-over";
     ctx.lineWidth = lineWidth;
     ctx.beginPath();
     ctx.moveTo(x, y);
@@ -149,6 +151,19 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ onImageReady }) =>
         <div className="toolbar-actions">
           <button
             type="button"
+            className={`btn-secondary ${isEraser ? "active" : ""}`}
+            onClick={() => setIsEraser((prev) => !prev)}
+            title={isEraser ? "Đang bật tẩy" : "Bật tẩy"}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+              <path d="M22 21H7" />
+              <path d="m5 11 9 9" />
+            </svg>
+            <span>Tẩy</span>
+          </button>
+          <button
+            type="button"
             className="btn-secondary"
             onClick={handleUndo}
             disabled={history.length === 0}
@@ -178,7 +193,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = ({ onImageReady }) =>
         ref={canvasRef}
         width={CANVAS_WIDTH}
         height={CANVAS_HEIGHT}
-        className="drawing-board"
+        className={`drawing-board ${isEraser ? "eraser-active" : ""}`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}

@@ -36,7 +36,7 @@ export function App() {
     setCopied(false);
 
     try {
-      const data = await recognizeHandwriting(imageBlob, setStatus);
+      const data = await recognizeHandwriting(imageBlob, setStatus, false);
       setResult(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Không thể kết nối tới máy chủ OCR.");

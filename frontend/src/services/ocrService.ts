@@ -16,6 +16,7 @@ function delay(ms: number): Promise<void> {
 export async function recognizeHandwriting(
   imageBlob: Blob,
   onStatus?: (message: string) => void,
+  useCrop: boolean = true,
 ): Promise<OcrResponse> {
   onStatus?.("Đang gửi ảnh lên máy chủ…");
 
@@ -23,7 +24,10 @@ export async function recognizeHandwriting(
   const formData = new FormData();
   formData.append("file", imageBlob, "handwriting.png");
 
-  const acceptResponse = await fetch(`${API_BASE_URL}/accept`, {
+  const params = new URLSearchParams();
+  params.append("use_crop", useCrop.toString());
+
+  const acceptResponse = await fetch(`${API_BASE_URL}/accept?${params.toString()}`, {
     method: "POST",
     body: formData,
   });

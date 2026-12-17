@@ -1,8 +1,11 @@
+import io
 import os
+import unicodedata
+from typing import Optional
 import modal
 
 # ==============================================================================
-# 1. CẤU HÌNH IMAGE & VOLUMES (Gộp thư viện cho cả DocLayout-YOLO và Qwen3-VL)
+# 1. CẤU HÌNH IMAGE & VOLUMES (Gộp thư viện cho DocLayout-YOLO, Qwen3-VL & Pillow)
 # ==============================================================================
 ocr_image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -28,7 +31,7 @@ ocr_image = (
     })
 )
 
-# Image nhẹ riêng cho web endpoint: chỉ proxy + polling, KHÔNG cần GPU/torch
+# Image nhẹ riêng cho web endpoint: chỉ nhận request + polling, KHÔNG cần GPU/torch/pillow
 web_image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install(
@@ -39,12 +42,20 @@ web_image = (
 
 app = modal.App("vietnamese-hw-ocr", image=ocr_image)
 
-# Mount cả 2 Volume để lấy weights của Qwen và weights của DocLayout-YOLO
+# Volume duy nhất chứa cả trọng số Qwen3-VL + LoRA adapter lẫn DocLayout-YOLO
 weights_vol = modal.Volume.from_name("vn-ocr-weights", create_if_missing=True)
 
+
 # ==============================================================================
-# 2. CẤU HÌNH THAM SỐ MÔ HÌNH
+# 2. CẤU HÌNH THAM SỐ TIỀN XỬ LÝ & MÔ HÌNH
 # ==============================================================================
+# --- Tiền xử lý ảnh (gộp từ preprocess.py) ---
+# Giữ độ nét cho trang A4 nhiều dòng: ngưỡng resize tối đa 2480px.
+# Nếu muốn ghi đè MAX_IMAGE_SIDE trên cloud, hãy khai báo trong ocr_image.env(...) hoặc Modal Secret.
+MIN_IMAGE_SIDE = 32
+MAX_IMAGE_SIDE = max(MIN_IMAGE_SIDE, int(os.getenv("MAX_IMAGE_SIDE", "2480")))
+
+# --- Mô hình layout & OCR ---
 YOLO_MODEL_PATH = "/weights/doclayout_yolo/best.pt"
 
 OCR_PROMPT = (
@@ -57,21 +68,94 @@ MAX_NEW_TOKENS = 512
 
 
 # ==============================================================================
-# 3. HÀM HẬU XỬ LÝ CẮT KHỐI DÒNG (TÁCH RANH GIỚI THEO KHE TRẮNG NÉT MỰC)
+# 3. TIỀN XỬ LÝ ẢNH & CHUẨN HÓA VĂN BẢN (Gộp từ preprocess.py)
 # ==============================================================================
-def snap_to_ink_valley(gray_img, target_y: int, x1: int, x2: int, search_radius: int = 25) -> int:
+def prepare_image(image_bytes: bytes) -> "Image.Image":
+    """
+    Chuẩn hóa ảnh đầu vào (upload hoặc HTML5 Canvas) trước khi đưa vào YOLO/Qwen:
+    1. Xoay đúng chiều theo EXIF.
+    2. Ghép nền trắng cho ảnh có kênh trong suốt (tránh biến thành nền đen mất nét bút).
+    3. Resize giữ tỷ lệ nằm gọn trong khoảng [MIN_IMAGE_SIDE, MAX_IMAGE_SIDE].
+    """
+    # Import Pillow bên trong hàm để tránh lỗi thiếu thư viện khi parse file ở máy local
+    from PIL import Image, ImageOps
+
+    if not image_bytes:
+        raise ValueError("Dữ liệu ảnh trống.")
+
+    img = Image.open(io.BytesIO(image_bytes))
+
+    # 1. Tự động xoay ảnh đúng hướng nếu ảnh upload có metadata EXIF
+    img = ImageOps.exif_transpose(img)
+
+    # 2. Ghép nền trắng nếu ảnh có kênh trong suốt (từ HTML5 Canvas hoặc PNG)
+    if img.mode in ("RGBA", "LA", "PA") or (
+        img.mode == "P" and "transparency" in img.info
+    ):
+        alpha_img = img.convert("RGBA")
+        white_bg = Image.new("RGBA", alpha_img.size, (255, 255, 255, 255))
+        img = Image.alpha_composite(white_bg, alpha_img).convert("RGB")
+    else:
+        img = img.convert("RGB")
+
+    # 3. Chuẩn hóa kích thước trong khoảng [MIN_IMAGE_SIDE, MAX_IMAGE_SIDE], giữ nguyên tỷ lệ
+    width, height = img.size
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Kích thước ảnh không hợp lệ: {width}x{height}")
+
+    longest_side = max(width, height)
+    shortest_side = min(width, height)
+
+    if longest_side > MAX_IMAGE_SIDE:
+        scale = MAX_IMAGE_SIDE / longest_side
+        new_w = max(MIN_IMAGE_SIDE, int(round(width * scale)))
+        new_h = max(MIN_IMAGE_SIDE, int(round(height * scale)))
+        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    elif shortest_side < MIN_IMAGE_SIDE:
+        scale = MIN_IMAGE_SIDE / shortest_side
+        # Chặn trần MAX_IMAGE_SIDE phòng trường hợp ảnh quá dẹt (ví dụ 10x1000)
+        new_w = min(MAX_IMAGE_SIDE, max(MIN_IMAGE_SIDE, int(round(width * scale))))
+        new_h = min(MAX_IMAGE_SIDE, max(MIN_IMAGE_SIDE, int(round(height * scale))))
+        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    return img
+
+
+def normalize_vietnamese_text(raw_text: str) -> str:
+    """Loại bỏ khoảng trắng thừa và đưa toàn bộ dấu tiếng Việt về chuẩn dựng sẵn NFC."""
+    return unicodedata.normalize("NFC", raw_text.strip())
+
+
+# ==============================================================================
+# 4. HÀM HẬU XỬ LÝ CẮT KHỐI DÒNG (TÁCH RANH GIỚI THEO KHE TRẮNG NÉT MỰC)
+# ==============================================================================
+def snap_to_ink_valley(
+    gray_img,
+    target_y: int,
+    x1: int,
+    x2: int,
+    search_radius: int = 25,
+    min_y: Optional[int] = None,
+    max_y: Optional[int] = None,
+) -> int:
     """Dò tìm hàng ngang ít mực chữ nhất quanh target_y để cắt gọn vào khe giữa 2 dòng."""
     import numpy as np
 
     h, w = gray_img.shape
-    y_min = max(0, target_y - search_radius)
-    y_max = min(h - 1, target_y + search_radius)
+    safe_target_y = max(0, min(h - 1, target_y))
+
+    y_min = max(0, safe_target_y - search_radius)
+    y_max = min(h - 1, safe_target_y + search_radius)
+    if min_y is not None:
+        y_min = max(y_min, min_y)
+    if max_y is not None:
+        y_max = min(y_max, max_y)
     if y_max <= y_min:
-        return target_y
+        return safe_target_y
 
     roi = gray_img[y_min:y_max, max(0, x1):min(w, x2)]
     if roi.size == 0:
-        return target_y
+        return safe_target_y
 
     # Lọc bỏ dòng kẻ ngang nhạt màu của vở học sinh, chỉ giữ lại nét mực đậm
     ink_mask = (roi < 140).astype(np.float32)
@@ -94,22 +178,35 @@ def resolve_overlapping_blocks(boxes, scores, gray_img):
     items = np.hstack([boxes, scores[:, None]])
     items = items[np.argsort(items[:, 1])]
 
-    # Bước 1: Loại bỏ box con nằm lọt hoàn toàn (>85%) trong box lớn hơn
+    # Bước 1: Loại bỏ box con nằm lọt (>85%) trong box lớn/tốt hơn
     cleaned = []
     for i in range(len(items)):
-        x1, y1, x2, y2, _ = items[i]
+        x1, y1, x2, y2, conf_i = items[i]
         area_i = (x2 - x1) * (y2 - y1)
+        if area_i <= 0:
+            continue
+
         is_contained = False
         for j in range(len(items)):
             if i == j:
                 continue
-            kx1, ky1, kx2, ky2, _ = items[j]
+            kx1, ky1, kx2, ky2, conf_j = items[j]
+            area_j = (kx2 - kx1) * (ky2 - ky1)
+            if area_j <= 0:
+                continue
+
             ix1, iy1 = max(x1, kx1), max(y1, ky1)
             ix2, iy2 = min(x2, kx2), min(y2, ky2)
             inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-            if area_i > 0 and (inter / area_i) > 0.85:
-                is_contained = True
-                break
+            if (inter / area_i) > 0.85:
+                # Thứ tự chặt (diện tích, conf, -index) để không bao giờ xóa nhầm cả 2 box trùng khít
+                if (
+                    area_j > area_i
+                    or (area_j == area_i and conf_j > conf_i)
+                    or (area_j == area_i and conf_j == conf_i and j < i)
+                ):
+                    is_contained = True
+                    break
         if not is_contained:
             cleaned.append(items[i])
 
@@ -128,22 +225,36 @@ def resolve_overlapping_blocks(boxes, scores, gray_img):
         x_overlap = min(px2, cx2) - max(px1, cx1)
         min_w = min(px2 - px1, cx2 - cx1)
 
-        if x_overlap > 0.3 * min_w and py2 > cy1:
+        if min_w > 0 and x_overlap > 0.3 * min_w and py2 > cy1:
             if cy2 <= py2 + 10:
                 continue
 
             raw_split_y = int(py2) if p_conf >= c_conf else int(cy1)
             raw_split_y = max(int(cy1), min(int(py2), raw_split_y))
 
+            # Giới hạn vùng dò khe trắng để không ăn lẹm toàn bộ block trước hoặc sau
+            safe_min_y = max(int(cy1), int(py1) + 18)
+            safe_max_y = min(int(py2), int(cy2) - 18)
+
             shared_x1 = int(min(px1, cx1))
             shared_x2 = int(max(px2, cx2))
-            clean_split_y = snap_to_ink_valley(gray_img, raw_split_y, shared_x1, shared_x2)
+            if safe_min_y <= safe_max_y:
+                clean_split_y = snap_to_ink_valley(
+                    gray_img,
+                    raw_split_y,
+                    shared_x1,
+                    shared_x2,
+                    min_y=safe_min_y,
+                    max_y=safe_max_y,
+                )
+            else:
+                clean_split_y = max(int(py1) + 1, min(int(cy2) - 1, raw_split_y))
 
-            prev[3] = clean_split_y
-            curr_copy = curr.copy()
-            curr_copy[1] = clean_split_y
-
-            if (curr_copy[3] - curr_copy[1]) > 18:
+            # Chỉ cập nhật ranh giới khi phần còn lại của curr đủ chứa tối thiểu 1 dòng (>18px)
+            if (curr[3] - clean_split_y) > 18:
+                prev[3] = clean_split_y
+                curr_copy = curr.copy()
+                curr_copy[1] = clean_split_y
                 resolved.append(curr_copy)
         else:
             resolved.append(curr.copy())
@@ -152,11 +263,11 @@ def resolve_overlapping_blocks(boxes, scores, gray_img):
 
 
 # ==============================================================================
-# 4. SERVICE CHÍNH: DETECT + CROP + OCR
+# 5. GPU WORKER: TIỀN XỬ LÝ -> DETECT & CROP -> QWEN3-VL OCR -> CHUẨN HÓA NFC
 # ==============================================================================
 @app.cls(
     gpu="L40S",         # T thích siêu xịn cơ
-    volumes={"/weights": weights_vol,},
+    volumes={"/weights": weights_vol},
     scaledown_window=30,
 )
 class OCRService:
@@ -167,7 +278,6 @@ class OCRService:
         from peft import PeftModel
         from transformers import (
             AutoProcessor,
-            BitsAndBytesConfig,
             Qwen3VLForConditionalGeneration,
         )
 
@@ -181,10 +291,12 @@ class OCRService:
         base_model_id = "/weights/base_model"
         if not os.path.exists(os.path.join(base_model_id, "config.json")):
             base_model_id = os.path.join(base_model_id, "qwen3-vl-8b-base")
+        if not os.path.exists(os.path.join(base_model_id, "config.json")):
+            raise FileNotFoundError(f"Không tìm thấy base model Qwen3-VL tại {base_model_id}")
 
         adapter_path = "/weights/lora_adapter_multiline"
-        if not os.path.exists(adapter_path) and os.path.exists("/data/lora_adapter_multiline"):
-            adapter_path = "/data/lora_adapter_multiline"
+        if not os.path.exists(adapter_path):
+            raise FileNotFoundError(f"Không tìm thấy LoRA adapter tại {adapter_path}")
 
         processor_source = (
             adapter_path
@@ -198,7 +310,6 @@ class OCRService:
             local_files_only=True,
         )
 
-        
         base_model = Qwen3VLForConditionalGeneration.from_pretrained(
             base_model_id,
             torch_dtype=torch.bfloat16,
@@ -245,7 +356,7 @@ class OCRService:
             return [{"index": 0, "bbox": [0, 0, w, h], "conf": 1.0, "image": pil_image}]
 
         crops = []
-        for idx, item in enumerate(clean_blocks):
+        for item in clean_blocks:
             x1, y1, x2, y2, score = item
             bw = x2 - x1
 
@@ -254,18 +365,24 @@ class OCRService:
             nx2 = min(w, int(x2 + bw * pad_x_ratio))
             ny2 = min(h, int(y2 + 2))
 
+            if nx2 <= nx1 or ny2 <= ny1:
+                continue
+
             crop_rgb = img_rgb[ny1:ny2, nx1:nx2]
             crops.append({
-                "index": idx,
+                "index": len(crops),
                 "bbox": [nx1, ny1, nx2, ny2],
                 "conf": round(float(score), 3),
                 "image": Image.fromarray(crop_rgb),
             })
 
+        if not crops:
+            return [{"index": 0, "bbox": [0, 0, w, h], "conf": 1.0, "image": pil_image}]
+
         return crops
 
     def _generate_batch(self, pil_images: list, batch_size: int = 4) -> list[str]:
-        """Chạy OCR theo từng batch nhỏ để tối ưu tốc độ trên GPU L4 mà không tràn VRAM."""
+        """Chạy OCR theo từng batch trên GPU L40S (có thể tăng batch_size=8 nếu cần)."""
         import torch
 
         if not pil_images:
@@ -318,19 +435,24 @@ class OCRService:
                     skip_special_tokens=True,
                     clean_up_tokenization_spaces=False,
                 )
-                results.extend([t.strip() for t in decoded])
+                # Chuẩn hóa Unicode dựng sẵn NFC cho cả từng block và văn bản ghép
+                results.extend([normalize_vietnamese_text(t) for t in decoded])
         finally:
             self.processor.tokenizer.padding_side = orig_padding_side
 
         return results
 
     @modal.method()
-    def process_image_bytes(self, image_bytes: bytes, use_crop: bool = True, conf: float = 0.40) -> dict:
-        import io
+    def process_image_bytes(
+        self,
+        image_bytes: bytes,
+        use_crop: bool = True,
+        conf: float = 0.40,
+    ) -> dict:
         import time
-        from PIL import Image
 
-        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        # Tiền xử lý EXIF + nền trắng cho ảnh Canvas/PNG + chuẩn hóa kích thước
+        image = prepare_image(image_bytes)
 
         t0 = time.perf_counter()
         if use_crop:
@@ -355,7 +477,10 @@ class OCRService:
             })
 
         full_text = "\n".join([t for t in texts if t])
-        print(f"[PIPELINE] blocks={len(blocks)} | detect={detect_ms:.0f}ms | ocr={ocr_ms:.0f}ms")
+        print(
+            f"[PIPELINE] size={image.size} | blocks={len(blocks)} "
+            f"| detect={detect_ms:.0f}ms | ocr={ocr_ms:.0f}ms"
+        )
 
         return {
             "text": full_text,
@@ -366,6 +491,10 @@ class OCRService:
             },
         }
 
+
+# ==============================================================================
+# 6. CPU WEB GATEWAY: NHẬN ẢNH BẤT ĐỒNG BỘ & POLL KẾT QUẢ (TRÁNH 303 SEE OTHER)
+# ==============================================================================
 @app.function(image=web_image)
 @modal.concurrent(max_inputs=10)
 @modal.asgi_app()
@@ -379,6 +508,7 @@ def api():
     web_app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -387,22 +517,28 @@ def api():
     async def accept_job(
         file: UploadFile = File(...),
         use_crop: bool = Query(True, description="Bật/tắt bước tự động cắt khối dòng bằng YOLO"),
-        conf: float = Query(0.40, description="Ngưỡng độ tự tin của YOLO"),
+        conf: float = Query(0.40, ge=0.0, le=1.0, description="Ngưỡng độ tự tin của YOLO"),
     ):
-        # Đọc ảnh và spawn job GPU bất đồng bộ, trả ngay call_id để client poll
         image_bytes = await file.read()
-        call = OCRService().process_image_bytes.spawn(
-            image_bytes=image_bytes,
-            use_crop=use_crop,
-            conf=conf,
-        )
-        return {"call_id": call.object_id}
+        if not image_bytes:
+            raise HTTPException(status_code=400, detail="File ảnh trống.")
+
+        # Spawn job GPU bất đồng bộ, trả ngay call_id để client poll
+        try:
+            call = OCRService().process_image_bytes.spawn(
+                image_bytes=image_bytes,
+                use_crop=use_crop,
+                conf=conf,
+            )
+            return {"call_id": call.object_id}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Không thể khởi tạo tác vụ OCR: {exc}")
 
     @web_app.get("/result/{call_id}")
     async def poll_results(call_id: str):
-        # Lấy lại FunctionCall theo id để hỏi kết quả (hoặc báo "chưa xong")
-        function_call = modal.FunctionCall.from_id(call_id)
+        # Lấy lại FunctionCall theo id để hỏi kết quả (hoặc báo "pending" khi chưa xong)
         try:
+            function_call = modal.FunctionCall.from_id(call_id)
             raw = function_call.get(timeout=0)
         except TimeoutError:
             return JSONResponse({"status": "pending"}, status_code=202)
@@ -423,7 +559,7 @@ def api():
 
 
 # ==============================================================================
-# 5. ENTRYPOINT CHẠY THỬ NGHIỆM TRỰC TIẾP TỪ MÁY LOCAL
+# 7. ENTRYPOINT CHẠY THỬ NGHIỆM TRỰC TIẾP TỪ MÁY LOCAL
 # ==============================================================================
 @app.local_entrypoint()
 def main(img_path: str, conf: float = 0.40):
@@ -438,7 +574,10 @@ def main(img_path: str, conf: float = 0.40):
     res = service.process_image_bytes.remote(image_bytes=image_bytes, use_crop=True, conf=conf)
 
     print("\n" + "=" * 60)
-    print(f"KẾT QUẢ NHẬN DIỆN ({len(res['blocks'])} khối | Detect: {res['timing_ms']['detect']}ms | OCR: {res['timing_ms']['ocr']}ms)")
+    print(
+        f"KẾT QUẢ NHẬN DIỆN ({len(res['blocks'])} khối "
+        f"| Detect: {res['timing_ms']['detect']}ms | OCR: {res['timing_ms']['ocr']}ms)"
+    )
     print("=" * 60)
     for b in res["blocks"]:
         print(f"\n--- [Khối #{b['index']} | conf={b['conf']} | bbox={b['bbox']}] ---")

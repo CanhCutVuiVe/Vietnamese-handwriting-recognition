@@ -293,6 +293,10 @@ body {
   border-color: #94a3b8;
 }
 
+.drawing-board.eraser-active {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'%3E%3Crect x='3' y='3' width='14' height='14' rx='1' fill='white' stroke='%239ca3af' stroke-width='1' filter='drop-shadow(1px 1px 2px %23000000)'/%3E%3C/svg%3E") 10 10, crosshair;
+}
+
 .upload-zone {
   min-height: 180px;
   display: flex;
@@ -518,6 +522,12 @@ body {
   background: #ecfdf5;
   color: #047857;
   border-color: #a7f3d0;
+}
+
+.btn-secondary.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 .btn-secondary:disabled {
